@@ -3,12 +3,12 @@ using Soenneker.Google.DataManager.Client.Abstract;
 using Google.Apis.DataManager.v1;
 using Google.Apis.DataManager.v1.Data;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -35,19 +35,19 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
         if (sale.Value < 0)
             throw new ArgumentOutOfRangeException(nameof(sale), "Sale value cannot be negative.");
         string currency = sale.Currency.Trim().ToUpperInvariant();
-        if (!Regex.IsMatch(currency, "^[A-Z]{3}$", RegexOptions.CultureInvariant))
+        if (currency.Length != 3 || currency.AsSpan().ContainsAnyExceptInRange('A', 'Z'))
             throw new ArgumentException("Currency must be a three-letter ISO 4217 code.", nameof(sale));
         if (sale.EventSource is not ("WEB" or "APP" or "IN_STORE" or "PHONE" or "MESSAGE" or "OTHER"))
             throw new ArgumentException("Specify the actual conversion event source.", nameof(sale));
 
-        var identifiers = new List<UserIdentifier>(2);
+        List<UserIdentifier>? identifiers = null;
         if (sale.Email != null)
-            identifiers.Add(new UserIdentifier { EmailAddress = HashEmail(sale.Email) });
+            (identifiers ??= new List<UserIdentifier>(2)).Add(new UserIdentifier { EmailAddress = HashEmail(sale.Email) });
         if (sale.PhoneNumber != null)
-            identifiers.Add(new UserIdentifier { PhoneNumber = HashPhone(sale.PhoneNumber) });
+            (identifiers ??= new List<UserIdentifier>(2)).Add(new UserIdentifier { PhoneNumber = HashPhone(sale.PhoneNumber) });
         string? gclid = Clean(sale.Gclid), gbraid = Clean(sale.Gbraid), wbraid = Clean(sale.Wbraid);
         bool hasClick = gclid != null || gbraid != null || wbraid != null;
-        if (!hasClick && identifiers.Count == 0)
+        if (!hasClick && identifiers == null)
             throw new ArgumentException("At least one click identifier, email, or phone number is required.",
                 nameof(sale));
 
@@ -59,7 +59,7 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
             Currency = currency,
             EventSource = sale.EventSource,
             AdIdentifiers = hasClick ? new AdIdentifiers { Gclid = gclid, Gbraid = gbraid, Wbraid = wbraid } : null,
-            UserData = identifiers.Count > 0 ? new UserData { UserIdentifiers = identifiers } : null,
+            UserData = identifiers != null ? new UserData { UserIdentifiers = identifiers } : null,
             Consent = sale.Consent
         };
     }
@@ -91,7 +91,7 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
             var batch = new IngestEventsRequest
             {
                 Destinations = destinations,
-                Events = events.AsSpan(start, count).ToArray(),
+                Events = events.Length == count ? events : new ArraySegment<Event>(events, start, count),
                 Consent = request.Consent,
                 Encoding = request.Encoding,
                 EncryptionInfo = request.EncryptionInfo,
@@ -129,34 +129,61 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
 
     private static string HashEmail(string value)
     {
-        string email = string.Concat(value.Where(c => !char.IsWhiteSpace(c))).ToLowerInvariant();
-        int at = email.IndexOf('@');
-        if (at <= 0 || at != email.LastIndexOf('@') || at == email.Length - 1)
-            throw new ArgumentException("Email must be a raw email address.", nameof(value));
-        string local = email[..at];
-        string domain = email[(at + 1)..];
-        if (domain is "gmail.com" or "googlemail.com")
+        char[]? rented = null;
+        Span<char> chars = value.Length <= 384 ? stackalloc char[value.Length] : (rented = ArrayPool<char>.Shared.Rent(value.Length));
+        try
         {
-            int plus = local.IndexOf('+');
-            if (plus >= 0)
-                local = local[..plus];
-            local = local.Replace(".", "", StringComparison.Ordinal);
-        }
+            int length = 0;
+            foreach (char c in value)
+                if (!char.IsWhiteSpace(c)) chars[length++] = c;
+            string email = new string(chars[..length]).ToLowerInvariant();
+            int at = email.IndexOf('@');
+            if (at <= 0 || at != email.LastIndexOf('@') || at == email.Length - 1)
+                throw new ArgumentException("Email must be a raw email address.", nameof(value));
+            if (email.AsSpan(at + 1) is not ("gmail.com" or "googlemail.com"))
+                return Hash(email);
 
-        if (local.Length == 0)
-            throw new ArgumentException("Email local part is empty after normalization.", nameof(value));
-        return Hash(local + "@" + domain);
+            int written = 0;
+            foreach (char c in email.AsSpan(0, at))
+            {
+                if (c == '+') break;
+                if (c != '.') chars[written++] = c;
+            }
+            if (written == 0)
+                throw new ArgumentException("Email local part is empty after normalization.", nameof(value));
+            email.AsSpan(at).CopyTo(chars[written..]);
+            return Hash(chars[..(written + email.Length - at)]);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<char>.Shared.Return(rented, clearArray: true);
+        }
     }
 
     private static string HashPhone(string value)
     {
-        string phone = value.Trim();
-        if (!Regex.IsMatch(phone, @"^\+[1-9][0-9]{1,14}$", RegexOptions.CultureInvariant))
+        ReadOnlySpan<char> phone = value.AsSpan().Trim();
+        if (phone.Length is < 3 or > 16 || phone[0] != '+' || phone[1] == '0' || phone[1..].ContainsAnyExceptInRange('0', '9'))
             throw new ArgumentException("Phone number must use E.164 format, including + and country code.",
                 nameof(value));
         return Hash(phone);
     }
 
-    private static string Hash(string value) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+    private static string Hash(ReadOnlySpan<char> value)
+    {
+        Span<byte> digest = stackalloc byte[SHA256.HashSizeInBytes];
+        int length = value.Length <= 170 ? value.Length * 3 : Encoding.UTF8.GetByteCount(value);
+        byte[]? rented = null;
+        Span<byte> bytes = length <= 512 ? stackalloc byte[length] : (rented = ArrayPool<byte>.Shared.Rent(length));
+        try
+        {
+            int written = Encoding.UTF8.GetBytes(value, bytes);
+            SHA256.HashData(bytes[..written], digest);
+            return Convert.ToHexStringLower(digest);
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<byte>.Shared.Return(rented, clearArray: true);
+        }
+    }
 }
