@@ -56,6 +56,8 @@ public sealed class GoogleDataManagerConversionsUtilTests
         Check(result.AdIdentifiers.Gclid == "click-1", "Click identifier changed.");
         Event custom = util.CreateEvent(Sale("User.Name+tag@Example.com", null, null));
         Check(custom.UserData.UserIdentifiers[0].EmailAddress == Hash("user.name+tag@example.com"), "Non-Gmail dots/plus were removed.");
+        Event unicode = util.CreateEvent(Sale(" J\u00d6.HN+tag@Gmail.com ", null, null));
+        Check(unicode.UserData.UserIdentifiers[0].EmailAddress == Hash("j\u00f6hn@gmail.com"), "Unicode Gmail normalization changed.");
         Check(custom.Consent == null, "Consent was invented.");
         Event clickOnly = util.CreateEvent(Sale(null, null, null));
         Check(clickOnly.UserData == null, "Click-only event included empty user data.");
@@ -118,6 +120,16 @@ public sealed class GoogleDataManagerConversionsUtilTests
         var util = new GoogleDataManagerConversionsUtil(transport);
         await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", Request(0), cancellationToken: cancellationToken));
         await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", Request(2001), cancellationToken: cancellationToken));
+        IngestEventsRequest invalid = Request(2);
+        invalid.Events = [new Event(), null!];
+        await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", invalid, cancellationToken));
+        invalid.Events = new List<Event> { null! };
+        await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", invalid, cancellationToken));
+        invalid.Events = new ArraySegment<Event>(new Event[] { new(), null!, new() }, 1, 1);
+        await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", invalid, cancellationToken));
+        invalid.Events = new[] { new Event() };
+        invalid.Destinations = new Destination[] { null! };
+        await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", invalid, cancellationToken));
         IngestEventsRequest missingEncoding = Request(1);
         missingEncoding.Events[0].UserData = new UserData();
         await ThrowsAsync<ArgumentException>(() => util.Upload("sales.json", missingEncoding, cancellationToken: cancellationToken));

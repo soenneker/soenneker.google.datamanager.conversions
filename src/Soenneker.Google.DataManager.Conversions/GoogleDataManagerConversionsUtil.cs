@@ -121,14 +121,24 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
     private static void Validate(IngestEventsRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.Destinations == null || request.Destinations.Count == 0 || request.Destinations.Any(d => d == null))
+        if (request.Destinations == null || request.Destinations.Count == 0 || ContainsNull(request.Destinations))
             throw new ArgumentException("At least one non-null destination is required.", nameof(request));
-        if (request.Events == null || request.Events.Any(e => e == null))
+        if (request.Events == null || ContainsNull(request.Events))
             throw new ArgumentException("Events must be a non-null list with no null entries.", nameof(request));
         if (request.Encoding is not ("HEX" or "BASE64") &&
             request.Events.Any(e => e.UserData != null || e.ThirdPartyUserData != null))
             throw new ArgumentException("User data requires explicit HEX or BASE64 encoding.", nameof(request));
     }
+
+    private static bool ContainsNull<T>(IList<T> items) where T : class =>
+        items switch
+        {
+            T[] array => Array.IndexOf(array, null!) >= 0,
+            List<T> list => list.Contains(null!),
+            ArraySegment<T> segment when segment.Array is not null =>
+                Array.IndexOf(segment.Array, null!, segment.Offset, segment.Count) >= 0,
+            _ => items.Any(static item => item is null)
+        };
 
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
@@ -161,10 +171,17 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
                 if (!char.IsWhiteSpace(c)) chars[length++] = c;
             Span<char> compact = chars[..length];
             scoped ReadOnlySpan<char> email;
+            scoped Span<char> lower;
             if (Ascii.IsValid(compact))
             {
                 Ascii.ToLowerInPlace(compact, out _);
                 email = compact;
+            }
+            else if (length <= 384)
+            {
+                lower = stackalloc char[length];
+                int writtenLower = compact.ToLowerInvariant(lower);
+                email = writtenLower >= 0 ? lower[..writtenLower] : new string(compact).ToLowerInvariant();
             }
             else
                 email = new string(compact).ToLowerInvariant();
