@@ -34,9 +34,14 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
             throw new ArgumentException("A conversion timestamp is required.", nameof(sale));
         if (sale.Value < 0)
             throw new ArgumentOutOfRangeException(nameof(sale), "Sale value cannot be negative.");
-        string currency = sale.Currency.Trim().ToUpperInvariant();
+        string currency = sale.Currency;
         if (currency.Length != 3 || currency.AsSpan().ContainsAnyExceptInRange('A', 'Z'))
-            throw new ArgumentException("Currency must be a three-letter ISO 4217 code.", nameof(sale));
+        {
+            Span<char> code = stackalloc char[3];
+            if (currency.AsSpan().Trim().ToUpperInvariant(code) != 3 || code.ContainsAnyExceptInRange('A', 'Z'))
+                throw new ArgumentException("Currency must be a three-letter ISO 4217 code.", nameof(sale));
+            currency = new string(code);
+        }
         if (sale.EventSource is not ("WEB" or "APP" or "IN_STORE" or "PHONE" or "MESSAGE" or "OTHER"))
             throw new ArgumentException("Specify the actual conversion event source.", nameof(sale));
 
@@ -54,7 +59,7 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
         return new Event
         {
             TransactionId = sale.TransactionId,
-            EventTimestampDateTimeOffset = sale.Timestamp.ToUniversalTime(),
+            EventTimestampRaw = FormatTimestamp(sale.Timestamp),
             ConversionValue = (double)sale.Value,
             Currency = currency,
             EventSource = sale.EventSource,
@@ -120,12 +125,30 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
             throw new ArgumentException("At least one non-null destination is required.", nameof(request));
         if (request.Events == null || request.Events.Any(e => e == null))
             throw new ArgumentException("Events must be a non-null list with no null entries.", nameof(request));
-        if (request.Events.Any(e => e.UserData != null || e.ThirdPartyUserData != null) &&
-            request.Encoding is not ("HEX" or "BASE64"))
+        if (request.Encoding is not ("HEX" or "BASE64") &&
+            request.Events.Any(e => e.UserData != null || e.ThirdPartyUserData != null))
             throw new ArgumentException("User data requires explicit HEX or BASE64 encoding.", nameof(request));
     }
 
     private static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+    private static string FormatTimestamp(DateTimeOffset timestamp)
+    {
+        // The SDK uses UTC with 0, 3, 6 or 9 fractional digits. Round-trip formatting supplies seven.
+        DateTime utc = timestamp.UtcDateTime;
+        Span<char> text = stackalloc char[30];
+        utc.TryFormat(text, out _, "O", System.Globalization.CultureInfo.InvariantCulture);
+        long fraction = utc.Ticks % TimeSpan.TicksPerSecond;
+        int end = fraction == 0 ? 19 : fraction % TimeSpan.TicksPerMillisecond == 0 ? 23 :
+            fraction % TimeSpan.TicksPerMicrosecond == 0 ? 26 : 29;
+        if (end == 29)
+        {
+            text[27] = '0';
+            text[28] = '0';
+        }
+        text[end] = 'Z';
+        return new string(text[..(end + 1)]);
+    }
 
     private static string HashEmail(string value)
     {
@@ -136,22 +159,30 @@ public sealed class GoogleDataManagerConversionsUtil : IGoogleDataManagerConvers
             int length = 0;
             foreach (char c in value)
                 if (!char.IsWhiteSpace(c)) chars[length++] = c;
-            string email = new string(chars[..length]).ToLowerInvariant();
+            Span<char> compact = chars[..length];
+            scoped ReadOnlySpan<char> email;
+            if (Ascii.IsValid(compact))
+            {
+                Ascii.ToLowerInPlace(compact, out _);
+                email = compact;
+            }
+            else
+                email = new string(compact).ToLowerInvariant();
             int at = email.IndexOf('@');
             if (at <= 0 || at != email.LastIndexOf('@') || at == email.Length - 1)
                 throw new ArgumentException("Email must be a raw email address.", nameof(value));
-            if (email.AsSpan(at + 1) is not ("gmail.com" or "googlemail.com"))
+            if (email[(at + 1)..] is not ("gmail.com" or "googlemail.com"))
                 return Hash(email);
 
             int written = 0;
-            foreach (char c in email.AsSpan(0, at))
+            foreach (char c in email[..at])
             {
                 if (c == '+') break;
                 if (c != '.') chars[written++] = c;
             }
             if (written == 0)
                 throw new ArgumentException("Email local part is empty after normalization.", nameof(value));
-            email.AsSpan(at).CopyTo(chars[written..]);
+            email[at..].CopyTo(chars[written..]);
             return Hash(chars[..(written + email.Length - at)]);
         }
         finally

@@ -22,6 +22,26 @@ namespace Soenneker.Google.DataManager.Conversions.Tests;
 public sealed class GoogleDataManagerConversionsUtilTests
 {
     [Test]
+    public void Conversion_timestamp_matches_the_SDK_at_each_precision()
+    {
+        using var transport = new Transport();
+        var util = new GoogleDataManagerConversionsUtil(transport);
+        var start = new DateTimeOffset(2026, 1, 1, 0, 1, 2, TimeSpan.FromMinutes(345));
+        foreach (long ticks in new long[] { 0, 1, 10, 100, 10000, 1200000, 1234560, 1234567, 9999999 })
+        {
+            DateTimeOffset timestamp = start.AddTicks(ticks);
+            var expected = new Event { EventTimestampDateTimeOffset = timestamp.ToUniversalTime() };
+            Event actual = util.CreateEvent(new SaleConversion
+            {
+                TransactionId = "order", Timestamp = timestamp, Value = 1m, Currency = " usd ", EventSource = "WEB", Gclid = "click"
+            });
+            Check(actual.EventTimestampRaw == expected.EventTimestampRaw, $"Timestamp mismatch for {ticks} ticks.");
+            Check(actual.EventTimestampDateTimeOffset == timestamp, "Timestamp did not round-trip.");
+            Check(actual.Currency == "USD", "Currency was not normalized.");
+        }
+    }
+
+    [Test]
     public void Sale_mapping_hashes_identifiers_and_preserves_value_timestamp_and_consent()
     {
         using var transport = new Transport();
