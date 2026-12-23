@@ -47,6 +47,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Google.DataManager.Client" Version="11.0.118" />
+        <PackageReference Include="Soenneker.Google.DataManager.Client" Version="11.0.119" />
     </ItemGroup>
 </Project>
